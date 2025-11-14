@@ -442,14 +442,34 @@
             const contentDiv = document.createElement('div');
             contentDiv.className = 'message-content';
 
-            // Escape HTML special characters to avoid injection
-            const escapedContent = content
+            // Enhanced markdown parsing
+            let formattedContent = content;
+            const linkPlaceholders = [];
+            let placeholderIndex = 0;
+            
+            // Convert markdown links [text](url) to HTML links using placeholders
+            formattedContent = formattedContent.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, text, url) => {
+                // Escape the text to prevent XSS
+                const escapedText = text
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;');
+                const placeholder = `__LINK_PLACEHOLDER_${placeholderIndex}__`;
+                linkPlaceholders.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${escapedText}</a>`);
+                placeholderIndex++;
+                return placeholder;
+            });
+
+            // Now escape HTML special characters
+            formattedContent = formattedContent
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;');
 
-            // Enhanced markdown parsing
-            let formattedContent = escapedContent;
+            // Restore the link placeholders (they're already HTML, so they'll be preserved)
+            linkPlaceholders.forEach((link, index) => {
+                formattedContent = formattedContent.replace(`__LINK_PLACEHOLDER_${index}__`, link);
+            });
 
             // Convert **bold** to <strong>
             formattedContent = formattedContent.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
@@ -463,10 +483,14 @@
                 return `<div class="references-section">${title}${references}</div>`;
             });
 
-            // Convert URLs to clickable links (with better pattern)
+            // Convert plain URLs to clickable links (for URLs not in markdown format)
             const urlPattern = /(https?:\/\/[^\s<>"{}|\\^`\[\]]+)/gi;
             formattedContent = formattedContent.replace(urlPattern, (url) => {
-                return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+                // Check if this URL is already inside an <a> tag
+                if (formattedContent.indexOf(`href="${url}"`) === -1) {
+                    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+                }
+                return url;
             });
 
             // Convert newlines to <br> (do this last to preserve structure)

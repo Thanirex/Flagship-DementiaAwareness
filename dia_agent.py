@@ -7,6 +7,7 @@ import os
 import sys
 import re
 import csv
+import json
 from datetime import datetime
 from typing import List, Dict, Tuple
 from dotenv import load_dotenv
@@ -355,6 +356,9 @@ class DIAAgent:
 
         # Context cache: stores (query, response, keywords) for reuse
         self.context_cache: List[Dict[str, str]] = []
+        
+        # Load PDF reference links mapping
+        self.pdf_links_map = self._load_pdf_reference_links()
 
     def _build_rag_tools(self, category: str = None):
         """
@@ -958,6 +962,270 @@ Respond with ONLY the category name (e.g., "caregiving" or "core_medical"), noth
 
         return links[:num_links]
     
+    def _load_pdf_reference_links(self) -> Dict[str, str]:
+        """
+        Load PDF reference links from ReferenceLinks.json file
+        
+        Returns:
+            Dictionary mapping PDF filenames to their source links
+        """
+        pdf_links_map = {}
+        try:
+            json_path = os.path.join(os.path.dirname(__file__), 'ReferenceLinks.json')
+            if os.path.exists(json_path):
+                with open(json_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    for item in data:
+                        pdf_name = item.get('Pdf metadata', '').strip()
+                        link = item.get('Their Links', '').strip()
+                        if pdf_name and link:
+                            # Store multiple normalized versions for better matching
+                            # Remove .pdf extension for matching
+                            base_name = pdf_name.replace('.pdf', '').replace('.PDF', '')
+                            
+                            # Create multiple normalization keys
+                            normalized_variants = [
+                                base_name.lower().replace(' ', '').replace('-', '').replace('_', ''),  # Full normalization
+                                base_name.lower().replace(' ', '-'),  # Hyphenated
+                                base_name.lower().replace(' ', '_'),  # Underscored
+                                base_name.lower(),  # Just lowercase
+                                base_name.lower().replace('-', '').replace('_', ''),  # No hyphens/underscores
+                            ]
+                            
+                            # Store with all variants pointing to the same entry
+                            for variant in normalized_variants:
+                                if variant and variant not in pdf_links_map:
+                                    pdf_links_map[variant] = {
+                                        'original_name': pdf_name,
+                                        'link': link,
+                                        'base_name': base_name
+                                    }
+                            
+                            # Also store with original name as key (normalized)
+                            original_normalized = pdf_name.lower().strip()
+                            if original_normalized and original_normalized not in pdf_links_map:
+                                pdf_links_map[original_normalized] = {
+                                    'original_name': pdf_name,
+                                    'link': link,
+                                    'base_name': base_name
+                                }
+                            
+                            # Store additional variants for better matching
+                            # Create variants that match how _clean_pdf_filename processes names
+                            # (removes hyphens/underscores, adds spaces)
+                            cleaned_style_variants = [
+                                base_name.lower().replace('-', ' ').replace('_', ' '),  # Spaces instead of hyphens
+                                re.sub(r'\s+', ' ', base_name.lower().replace('-', ' ').replace('_', ' ')).strip(),  # Normalized spaces
+                            ]
+                            for variant in cleaned_style_variants:
+                                if variant and variant not in pdf_links_map:
+                                    pdf_links_map[variant] = {
+                                        'original_name': pdf_name,
+                                        'link': link,
+                                        'base_name': base_name
+                                    }
+                            
+                print(f"[Debug: Loaded {len(set(v['original_name'] for v in pdf_links_map.values()))} unique PDF reference links with {len(pdf_links_map)} matching variants]")
+            else:
+                print(f"[Debug: ReferenceLinks.json not found at {json_path}]")
+        except Exception as e:
+            print(f"[Debug: Error loading PDF reference links: {str(e)}]")
+            import traceback
+            traceback.print_exc()
+        
+        return pdf_links_map
+    
+    def _normalize_filename(self, filename: str) -> List[str]:
+        """
+        Generate multiple normalized variants of a filename for matching
+        
+        Args:
+            filename: The filename to normalize
+            
+        Returns:
+            List of normalized variants
+        """
+        # Remove extension and clean up
+        base = filename.replace('.pdf', '').replace('.PDF', '').strip()
+        
+        # Normalize multiple spaces to single space
+        base = re.sub(r'\s+', ' ', base)
+        
+        variants = [
+            base.lower().replace(' ', '').replace('-', '').replace('_', ''),  # Full normalization
+            base.lower().replace(' ', '-'),  # Hyphenated
+            base.lower().replace(' ', '_'),  # Underscored
+            base.lower(),  # Just lowercase
+            base.lower().replace('-', '').replace('_', ''),  # No hyphens/underscores
+            base.lower().replace('  ', ' ').strip(),  # Normalized spaces
+            base.lower().replace('-', ' ').replace('_', ' '),  # Convert hyphens/underscores to spaces
+        ]
+        
+        # Remove duplicates while preserving order
+        seen = set()
+        unique_variants = []
+        for v in variants:
+            if v and v not in seen:
+                seen.add(v)
+                unique_variants.append(v)
+        
+        return unique_variants
+    
+    def _calculate_similarity(self, str1: str, str2: str) -> float:
+        """
+        Calculate similarity ratio between two strings (simple implementation)
+        
+        Args:
+            str1: First string
+            str2: Second string
+            
+        Returns:
+            Similarity ratio (0.0 to 1.0)
+        """
+        if not str1 or not str2:
+            return 0.0
+        
+        # Count common characters
+        set1 = set(str1.lower())
+        set2 = set(str2.lower())
+        
+        if not set1 or not set2:
+            return 0.0
+        
+        intersection = len(set1 & set2)
+        union = len(set1 | set2)
+        
+        return intersection / union if union > 0 else 0.0
+    
+    def _find_pdf_link(self, uri: str, cleaned_title: str = None) -> str:
+        """
+        Find the reference link for a PDF file by matching its filename or cleaned title
+        
+        Args:
+            uri: The PDF URI (e.g., gs://bucket/Dementia-in-India-2020.pdf)
+            cleaned_title: Optional cleaned title (e.g., "Dementia In India (2020)")
+            
+        Returns:
+            The reference link if found, empty string otherwise
+        """
+        try:
+            # Extract filename from URI (handle gs://, http://, and local paths)
+            if '/' in uri:
+                filename = uri.split('/')[-1]
+            else:
+                filename = uri
+            
+            # Clean up filename (remove query parameters, etc.)
+            filename = filename.split('?')[0].split('#')[0]
+            
+            # Generate multiple normalized variants from filename
+            variants = self._normalize_filename(filename)
+            
+            # Also try matching with cleaned title if provided
+            if cleaned_title:
+                # Remove year from cleaned title for matching (e.g., "Dementia In India (2020)" -> "Dementia In India")
+                title_for_matching = re.sub(r'\s*\(\d{4}\)\s*', '', cleaned_title).strip()
+                # Also try with the original cleaned title (in case year wasn't extracted)
+                title_variants = self._normalize_filename(title_for_matching)
+                title_variants_original = self._normalize_filename(cleaned_title)
+                variants.extend(title_variants)
+                variants.extend(title_variants_original)
+                
+                # Also try direct matching with cleaned title (case-insensitive)
+                cleaned_lower = cleaned_title.lower().strip()
+                title_for_matching_lower = title_for_matching.lower().strip()
+                variants.append(cleaned_lower)
+                variants.append(title_for_matching_lower)
+            
+            # Try exact match with all variants
+            for variant in variants:
+                if variant in self.pdf_links_map:
+                    print(f"[Debug: Found PDF link exact match: '{filename}' (title: '{cleaned_title}') variant '{variant}' -> '{self.pdf_links_map[variant]['original_name']}']")
+                    return self.pdf_links_map[variant]['link']
+            
+            # Debug: Show what we're trying to match
+            print(f"[Debug: Trying to match PDF - URI: '{filename}', Cleaned title: '{cleaned_title}', Total variants: {len(variants)}]")
+            if len(variants) > 0:
+                print(f"[Debug: Sample variants: {variants[:5]}]")
+            print(f"[Debug: Total keys in pdf_links_map: {len(self.pdf_links_map)}]")
+            if len(self.pdf_links_map) > 0:
+                sample_keys = list(self.pdf_links_map.keys())[:5]
+                print(f"[Debug: Sample keys in map: {sample_keys}]")
+            
+            # Try fuzzy matching with similarity threshold
+            best_match = None
+            best_similarity = 0.0
+            threshold = 0.6  # 60% similarity threshold
+            
+            for variant in variants:
+                for key, value in self.pdf_links_map.items():
+                    similarity = self._calculate_similarity(variant, key)
+                    if similarity > best_similarity and similarity >= threshold:
+                        best_similarity = similarity
+                        best_match = value
+            
+            if best_match:
+                print(f"[Debug: Found PDF link fuzzy match (similarity: {best_similarity:.2f}): '{filename}' -> '{best_match['original_name']}']")
+                return best_match['link']
+            
+            # Try word-based matching (check if key parts of filename match)
+            # Use cleaned title if available, otherwise use filename
+            text_to_match = cleaned_title if cleaned_title else filename.replace('.pdf', '').replace('.PDF', '')
+            base_text = text_to_match.lower()
+            # Normalize spaces and separators for word extraction
+            base_text_normalized = re.sub(r'[-\s_]+', ' ', base_text).strip()
+            
+            for key, value in self.pdf_links_map.items():
+                base_key = value['base_name'].lower()
+                base_key_normalized = re.sub(r'[-\s_]+', ' ', base_key).strip()
+                
+                # Extract words (filter out very short words like 'a', 'an', 'the', etc., and numbers)
+                text_words = set([w for w in base_text_normalized.split() if len(w) > 2 and not w.isdigit()])
+                key_words = set([w for w in base_key_normalized.split() if len(w) > 2 and not w.isdigit()])
+                
+                if text_words and key_words:
+                    common_words = text_words & key_words
+                    total_words = len(text_words | key_words)
+                    
+                    # If significant overlap (at least 2 words or 50% of words match)
+                    if len(common_words) >= 2 or (total_words > 0 and len(common_words) / total_words >= 0.5):
+                        print(f"[Debug: Found PDF link word match: '{filename}' (title: '{cleaned_title}') -> '{value['original_name']}']")
+                        return value['link']
+            
+            # Last resort: try partial string matching
+            # Use cleaned title if available for better matching
+            base_filename_lower = filename.replace('.pdf', '').replace('.PDF', '').lower()
+            match_text = cleaned_title.lower() if cleaned_title else base_filename_lower
+            match_text_normalized = re.sub(r'[-\s_]+', ' ', match_text).strip()
+            
+            for key, value in self.pdf_links_map.items():
+                base_key = value['base_name'].lower()
+                base_key_normalized = re.sub(r'[-\s_]+', ' ', base_key).strip()
+                
+                # Check if one contains the other (for cases like "Dementia-in-India-2020" vs "Dementia in India 2020")
+                if match_text_normalized in base_key_normalized or base_key_normalized in match_text_normalized:
+                    shorter = min(len(match_text_normalized), len(base_key_normalized))
+                    longer = max(len(match_text_normalized), len(base_key_normalized))
+                    if longer > 0 and shorter / longer >= 0.7:
+                        print(f"[Debug: Found PDF link partial match: '{filename}' (title: '{cleaned_title}') -> '{value['original_name']}']")
+                        return value['link']
+                
+                # Also try with original formats (before normalization)
+                if match_text in base_key or base_key in match_text:
+                    shorter = min(len(match_text), len(base_key))
+                    longer = max(len(match_text), len(base_key))
+                    if longer > 0 and shorter / longer >= 0.7:
+                        print(f"[Debug: Found PDF link partial match (original): '{filename}' (title: '{cleaned_title}') -> '{value['original_name']}']")
+                        return value['link']
+            
+            print(f"[Debug: No PDF link found for: '{filename}']")
+            return ""
+        except Exception as e:
+            print(f"[Debug: Error finding PDF link: {str(e)}]")
+            import traceback
+            traceback.print_exc()
+            return ""
+
     def _clean_pdf_filename(self, uri: str) -> str:
         """
         Extract and clean PDF filename for human-readable display
@@ -1049,7 +1317,8 @@ Respond with ONLY the category name (e.g., "caregiving" or "core_medical"), noth
                     'uri': uri,  # Keep original URI for reference
                     'title': title,  # Use cleaned PDF file name
                     'metadata': metadata,
-                    'is_pdf': True  # Mark as PDF source
+                    'is_pdf': True,  # Mark as PDF source
+                    'cleaned_title': title  # Store cleaned title for link matching
                 })
 
         # Build final sources list: RAG web links + processed PDFs
@@ -1085,7 +1354,8 @@ Respond with ONLY the category name (e.g., "caregiving" or "core_medical"), noth
 
         # Format citations with metadata
         citations_text = "\n---\n\n**References**\n\n"
-        for i, source in enumerate(final_sources, 1):
+        reference_lines = []
+        for source in final_sources:
             uri = source.get('uri', '')
             title = source.get('title')
             metadata = source.get('metadata', {})
@@ -1095,37 +1365,57 @@ Respond with ONLY the category name (e.g., "caregiving" or "core_medical"), noth
             is_pdf = source.get('is_pdf', False)
             if title:
                 # Has a title (from PDF processing)
-                citation = f"[{i}] {title}"
+                citation = f"- {title}"
                 year = metadata.get('year', '') if metadata else ''
                 if year:
                     citation += f" ({year})"
 
-                # For PDFs, show file name only (no URL)
+                # For PDFs, show file name with link if available
                 if is_pdf:
-                    # Just show the PDF file name - no URL
-                    citation += f"\n    (PDF Document)"
+                    # Try to find the reference link from JSON mapping
+                    # Pass both URI and cleaned title for better matching
+                    cleaned_title = source.get('cleaned_title') or title
+                    pdf_link = self._find_pdf_link(uri, cleaned_title)
+                    if pdf_link:
+                        if pdf_link.startswith("http"):
+                            citation += f": [{pdf_link}]({pdf_link})"
+                        else:
+                            citation += f": {pdf_link}"
+                    else:
+                        citation += ": (Link not available)"
                 elif not is_fallback:
-                    citation += f"\n    {uri}"
+                    if uri.startswith("http"):
+                        citation += f": [{uri}]({uri})"
+                    else:
+                        citation += ": (Link not available)"
                 else:
-                    citation += f"\n    (Link not available)"
+                    citation += ": (Link not available)"
             elif metadata and metadata.get('title'):
                 # Has metadata with title (from web links)
                 meta_title = metadata.get('title', '')
                 year = metadata.get('year', '')
                 category = metadata.get('category', '')
 
-                citation = f"[{i}] {meta_title}"
+                citation = f"- {meta_title}"
                 if year:
                     citation += f" ({year})"
                 if category:
                     cat_label = category.replace('_', ' ').title()
                     citation += f" — {cat_label}"
-                citation += f"\n    {uri}"
+                if uri.startswith("http"):
+                    citation += f": [{uri}]({uri})"
+                else:
+                    citation += ": (Link not available)"
             else:
                 # Just a URL
-                citation = f"[{i}] {uri}"
+                if uri.startswith("http"):
+                    citation = f"- [{uri}]({uri})"
+                else:
+                    citation = "- (Link not available)"
 
-            citations_text += citation + "\n"
+            reference_lines.append(citation)
+
+        citations_text += "\n".join(reference_lines)
 
         return citations_text.strip()
     
@@ -1195,30 +1485,35 @@ Respond with ONLY the category name (e.g., "caregiving" or "core_medical"), noth
         
         # Use LLM for more nuanced classification
         try:
-            intent_prompt = f"""Analyze the following user query and determine if it is related to dementia, Alzheimer's disease, or caregiving for people with dementia.
+            intent_prompt = f"""Analyze the following user query and determine if it is CLEARLY and SPECIFICALLY related to dementia, Alzheimer's disease, or caregiving for people with dementia.
 
 Query: "{user_message}"
 
-Consider the query dementia-related if it asks about:
-- Dementia itself (types, symptoms, causes, progression, diagnosis)
-- Alzheimer's disease
-- Caregiving for people with dementia
-- Memory loss related to dementia
-- Cognitive decline related to dementia
-- Support resources for dementia patients/caregivers
-- Prevention of dementia
-- How dementia affects daily life
-- Connection between dementia and other conditions (when dementia is the focus)
+Consider the query dementia-related ONLY if it:
+- Explicitly mentions dementia, Alzheimer's, or cognitive decline in the context of dementia
+- Asks about caring for someone WITH dementia (not general memory issues)
+- Asks about dementia symptoms, types, diagnosis, progression, or treatment
+- Asks about dementia prevention, risk factors, or research
+- Asks about resources specifically for dementia patients/caregivers
+- The user is clearly asking about dementia as a condition
 
-Consider the query NOT dementia-related if it asks about:
-- General mental health (depression, anxiety, etc.) without dementia connection
-- Other medical conditions unrelated to dementia
-- General topics (weather, jokes, random questions, celebrities, sports, entertainment)
+Consider the query NOT dementia-related if it:
+- Mentions memory loss but in context of stress, trauma, financial loss, depression, anxiety, or other life events (these are likely NOT dementia)
+- Asks about general mental health without dementia connection
+- Describes symptoms that could be stress/anxiety/depression related (panic attacks, hallucinations after trauma, memory issues after financial loss)
+- Asks "what kind of panic attack" or "what kind of mental health issue" - these are general mental health questions
+- Asks about other medical conditions unrelated to dementia
+- General topics (weather, jokes, celebrities, sports, entertainment)
 - Technical/IT questions
-- Completely unrelated topics
 
-Respond with ONLY one word: "YES" if dementia-related, "NO" if not dementia-related.
-Be lenient with edge cases - if there's any possible connection to dementia, respond "YES"."""
+IMPORTANT: Memory loss alone does NOT mean dementia. Memory loss after:
+- Financial loss/stress = likely stress/depression, NOT dementia
+- Trauma/panic attacks = likely mental health issue, NOT dementia
+- Life events = likely stress-related, NOT dementia
+
+Only classify as dementia if there's a CLEAR, EXPLICIT connection to dementia (e.g., "I'm worried I have dementia" or "my parent has dementia").
+
+Respond with ONLY one word: "YES" if clearly dementia-related, "NO" if not clearly dementia-related or if it's ambiguous/possibly mental health related."""
 
             response = self.client.models.generate_content(
                 model=self.model,
@@ -1231,20 +1526,50 @@ Be lenient with edge cases - if there's any possible connection to dementia, res
             
             # Handle None or empty response
             if not response or not hasattr(response, 'text') or response.text is None:
-                print(f"[Debug: Intent classification - LLM returned None, using keyword fallback]")
-                # Fallback to keyword check
-                dementia_keywords = ['dementia', 'alzheimer', 'memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
-                has_dementia_keyword = any(keyword in user_lower for keyword in dementia_keywords)
-                return has_dementia_keyword
+                print(f"[Debug: Intent classification - LLM returned None, using context-aware keyword fallback]")
+                # Context-aware fallback: check for mental health context indicators
+                mental_health_context = ['financial loss', 'stress', 'trauma', 'panic', 'anxiety', 'depression', 'hallucination']
+                has_mental_health_context = any(context in user_lower for context in mental_health_context)
+                
+                # Strong dementia keywords (explicit mentions)
+                strong_dementia_keywords = ['dementia', 'alzheimer', 'alzheimers']
+                has_strong_dementia_keyword = any(keyword in user_lower for keyword in strong_dementia_keywords)
+                
+                # Weak dementia keywords (could be general)
+                weak_dementia_keywords = ['memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
+                has_weak_dementia_keyword = any(keyword in user_lower for keyword in weak_dementia_keywords)
+                
+                # If there's mental health context and only weak keywords, likely NOT dementia
+                if has_mental_health_context and has_weak_dementia_keyword and not has_strong_dementia_keyword:
+                    print(f"[Debug: Context suggests mental health issue, not dementia]")
+                    return False
+                
+                # Otherwise, use keyword presence
+                return has_strong_dementia_keyword or has_weak_dementia_keyword
             
             result = response.text.strip().upper() if response.text else ""
             
             if not result:
-                print(f"[Debug: Intent classification - Empty response, using keyword fallback]")
-                # Fallback to keyword check
-                dementia_keywords = ['dementia', 'alzheimer', 'memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
-                has_dementia_keyword = any(keyword in user_lower for keyword in dementia_keywords)
-                return has_dementia_keyword
+                print(f"[Debug: Intent classification - Empty response, using context-aware keyword fallback]")
+                # Context-aware fallback: check for mental health context indicators
+                mental_health_context = ['financial loss', 'stress', 'trauma', 'panic', 'anxiety', 'depression', 'hallucination']
+                has_mental_health_context = any(context in user_lower for context in mental_health_context)
+                
+                # Strong dementia keywords (explicit mentions)
+                strong_dementia_keywords = ['dementia', 'alzheimer', 'alzheimers']
+                has_strong_dementia_keyword = any(keyword in user_lower for keyword in strong_dementia_keywords)
+                
+                # Weak dementia keywords (could be general)
+                weak_dementia_keywords = ['memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
+                has_weak_dementia_keyword = any(keyword in user_lower for keyword in weak_dementia_keywords)
+                
+                # If there's mental health context and only weak keywords, likely NOT dementia
+                if has_mental_health_context and has_weak_dementia_keyword and not has_strong_dementia_keyword:
+                    print(f"[Debug: Context suggests mental health issue, not dementia]")
+                    return False
+                
+                # Otherwise, use keyword presence
+                return has_strong_dementia_keyword or has_weak_dementia_keyword
             
             is_dementia_related = result.startswith("YES")
             
@@ -1254,12 +1579,30 @@ Be lenient with edge cases - if there's any possible connection to dementia, res
             
         except Exception as e:
             print(f"[Debug: Error in intent classification: {str(e)}]")
-            # On error, use keyword-based fallback instead of defaulting to True
-            print(f"[Debug: Using keyword-based fallback for intent classification]")
-            dementia_keywords = ['dementia', 'alzheimer', 'memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
-            has_dementia_keyword = any(keyword in user_lower for keyword in dementia_keywords)
-            print(f"[Debug: Keyword fallback result - Dementia-related: {has_dementia_keyword}]")
-            return has_dementia_keyword
+            # On error, use context-aware keyword-based fallback
+            print(f"[Debug: Using context-aware keyword fallback for intent classification]")
+            
+            # Context-aware fallback: check for mental health context indicators
+            mental_health_context = ['financial loss', 'stress', 'trauma', 'panic', 'anxiety', 'depression', 'hallucination']
+            has_mental_health_context = any(context in user_lower for context in mental_health_context)
+            
+            # Strong dementia keywords (explicit mentions)
+            strong_dementia_keywords = ['dementia', 'alzheimer', 'alzheimers']
+            has_strong_dementia_keyword = any(keyword in user_lower for keyword in strong_dementia_keywords)
+            
+            # Weak dementia keywords (could be general)
+            weak_dementia_keywords = ['memory', 'cognitive', 'caregiving', 'caregiver', 'forget']
+            has_weak_dementia_keyword = any(keyword in user_lower for keyword in weak_dementia_keywords)
+            
+            # If there's mental health context and only weak keywords, likely NOT dementia
+            if has_mental_health_context and has_weak_dementia_keyword and not has_strong_dementia_keyword:
+                print(f"[Debug: Context suggests mental health issue, not dementia]")
+                return False
+            
+            # Otherwise, use keyword presence
+            result = has_strong_dementia_keyword or has_weak_dementia_keyword
+            print(f"[Debug: Keyword fallback result - Dementia-related: {result}]")
+            return result
 
     def _generate_non_dementia_response(self, user_message: str) -> str:
         """
@@ -1269,29 +1612,37 @@ Be lenient with edge cases - if there's any possible connection to dementia, res
             user_message: The user's question or message
             
         Returns:
-            A helpful response redirecting to dementia topics
+            A helpful response addressing their concern and providing appropriate resources
         """
         try:
             redirect_prompt = f"""The user asked: "{user_message}"
 
-This question is not related to dementia. As a Dementia Information Assistant, you should:
-1. Acknowledge their question naturally and briefly
-2. If it's a mental health concern, provide 2-3 relevant helplines naturally (don't format as a list)
-3. Gently redirect to dementia topics in a natural, conversational way
-4. Be warm and helpful, not robotic
-5. Match their tone (if casual, be casual; if formal, be formal)
+This question is not clearly related to dementia. As a Dementia Information Assistant, you should:
+1. Acknowledge their concern with empathy and understanding
+2. If it's a mental health concern (memory loss after stress/trauma, panic attacks, hallucinations, etc.), provide appropriate mental health resources
+3. Suggest they consult a healthcare professional for proper diagnosis
+4. Gently mention that if they're concerned about dementia specifically, you can help with that
+5. Be warm, empathetic, and helpful - don't dismiss their concerns
+6. Match their tone (if casual, be casual; if formal, be formal)
 
-Important helplines (use only if relevant):
-- Mental Health Crisis: Tele MANAS (14416) or KIRAN (1800-599-0019)
+Important helplines (use if mental health concern):
+- Mental Health Crisis: Tele MANAS (14416) or KIRAN (1800-599-0019) - available 24/7
 - Medical Emergency: Universal Emergency (112) or Ambulance (108)
 
-Format your response naturally with:
-- Brief acknowledgment (1-2 sentences)
-- Helplines if relevant (mentioned conversationally, not as a list)
-- Natural redirect to dementia topics
-- 2-3 follow-up questions about dementia ONLY (format as "**You might also want to know:**" with numbered list)
+IMPORTANT GUIDELINES:
+- If they mention memory loss after financial loss, stress, trauma, or panic attacks, acknowledge these are likely stress/mental health related, NOT dementia
+- Encourage them to see a doctor for proper evaluation
+- Don't diagnose or assume it's dementia
+- Be supportive and understanding
+- If they want dementia-specific information, offer that as an option
 
-Keep it conversational and warm. Don't sound like a script."""
+Format your response naturally with:
+- Empathetic acknowledgment of their concern (2-3 sentences)
+- Appropriate guidance (mental health resources if relevant, suggestion to see a doctor)
+- Gentle mention that you specialize in dementia if they're interested
+- 2-3 follow-up questions about dementia ONLY if appropriate (format as "**You might also want to know:**" with numbered list)
+
+Keep it conversational, warm, and helpful. Don't sound like a script."""
 
             response = self.client.models.generate_content(
                 model=self.model,
